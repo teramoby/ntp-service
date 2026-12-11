@@ -1,0 +1,269 @@
+name: End-to-End NTP Monitor
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ntp-e2e-monitor
+  cancel-in-progress: false
+
+jobs:
+  e2e-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Run End-to-End Geo-DNS + UDP 123 NTP Checks
+        env:
+          MONITOR_TARGETS_JSON: ${{ secrets.MONITOR_TARGETS_JSON }}
+          MONITOR_REPORT_URL: ${{ secrets.MONITOR_REPORT_URL }}
+          MONITOR_ADMIN_TOKEN: ${{ secrets.MONITOR_ADMIN_TOKEN }}
+          GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, socket, struct, sys, time, urllib.request
+          from datetime import datetime, timezone
+
+          raw_cfg = os.environ.get("MONITOR_TARGETS_JSON", "").strip()
+          report_url = os.environ.get("MONITOR_REPORT_URL", "").strip()
+          admin_token = os.environ.get("MONITOR_ADMIN_TOKEN", "").strip()
+          run_url = os.environ.get("GITHUB_RUN_URL", "").strip()
+
+          if not raw_cfg or not report_url or not admin_token:
+              print("ERROR: Missing required monitor secrets.")
+              sys.exit(1)
+
+          cfg = json.loads(raw_cfg)
+          dns_specs = cfg.get("dns", [])
+          web_specs = cfg.get("web", [])
+
+          NTP_EPOCH_DELTA = 2208988800
+          MAX_OFFSET_SEC = 2.0
+
+          def strip_dot(s):
+              return s.rstrip(".").lower()
+
+          def query_doh(url, timeout=8.0):
+              t0 = time.monotonic()
+              req = urllib.request.Request(
+                  url,
+                  headers={"Accept": "application/dns-json", "Cache-Control": "no-cache"},
+              )
+              with urllib.request.urlopen(req, timeout=timeout) as resp:
+                  if resp.status != 200:
+                      raise RuntimeError(f"HTTP {resp.status}")
+                  data = json.loads(resp.read().decode("utf-8"))
+              return data, int((time.monotonic() - t0) * 1000)
+
+          def probe_ntp_udp123(ips, timeout=3.5):
+              last_err = "no IPs to probe"
+              for ip in ips[:3]:
+                  for _attempt in range(2):
+                      sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                      sock.settimeout(timeout)
+                      try:
+                          pkt = b"\x23" + 47 * b"\x00"
+                          t0 = time.time()
+                          sock.sendto(pkt, (ip, 123))
+                          data, _ = sock.recvfrom(1024)
+                          t1 = time.time()
+                          rtt_ms = int((t1 - t0) * 1000)
+                          if len(data) < 48:
+                              last_err = f"ip={ip} short reply ({len(data)} bytes)"
+                              continue
+                          u = struct.unpack("!BBBb11I", data[:48])
+                          mode = u[0] & 0x07
+                          stratum = u[1]
+                          ref_raw = data[12:16]
+                          if stratum <= 1:
+                              ref_id = ref_raw.decode("ascii", errors="replace").strip("\x00")
+                          else:
+                              ref_id = ".".join(str(b) for b in ref_raw)
+                          if mode != 4:
+                              last_err = f"ip={ip} unexpected NTP mode={mode}"
+                              continue
+                          if stratum < 1 or stratum > 15:
+                              last_err = f"ip={ip} invalid stratum={stratum} ref={ref_id}"
+                              continue
+                          tx_sec = u[13] - NTP_EPOCH_DELTA
+                          tx_frac = u[14] / (2**32)
+                          server_time = tx_sec + tx_frac
+                          midpoint = (t0 + t1) / 2.0
+                          offset_sec = round(server_time - midpoint, 4)
+                          if abs(offset_sec) > MAX_OFFSET_SEC:
+                              last_err = f"ip={ip} excessive clock offset={offset_sec:+.3f}s (stratum={stratum})"
+                              continue
+                          return {
+                              "ip": ip,
+                              "stratum": stratum,
+                              "offsetSec": offset_sec,
+                              "rttMs": rtt_ms,
+                              "refId": ref_id,
+                          }, None
+                      except Exception as e:
+                          last_err = f"ip={ip} {e}"
+                      finally:
+                          sock.close()
+              return None, f"UDP 123 NTP failed: {last_err}"
+
+          def eval_dns(spec, data, provider, latency_ms):
+              answers = data.get("Answer") or []
+              cnames = [strip_dot(a["data"]) for a in answers if a.get("type") == 5]
+              want_type = 1 if spec["qtype"] == "A" else 28
+              ips = [a["data"] for a in answers if a.get("type") == want_type]
+              if data.get("Status") != 0:
+                  return False, cnames, ips, f"DNS RCODE={data.get('Status')}"
+              if not ips:
+                  return False, cnames, ips, f"No {spec['qtype']} IP returned (cnames: {' -> '.join(cnames) or 'none'})"
+              missing = [w for w in spec.get("expectedCnames", []) if w not in cnames]
+              if missing:
+                  return False, cnames, ips, f"Routing mismatch: missing {missing}, got {cnames}"
+              return True, cnames, ips, None
+
+          def run_dns_e2e(spec):
+              provider = spec["primaryName"]
+              latency_ms = 0
+              cnames, ips, err = [], [], None
+              ok = False
+              try:
+                  data, latency_ms = query_doh(spec["primaryUrl"])
+                  ok, cnames, ips, err = eval_dns(spec, data, provider, latency_ms)
+                  if not ok and spec.get("fallbackUrl"):
+                      try:
+                          fb_data, fb_lat = query_doh(spec["fallbackUrl"])
+                          fb_ok, fb_cn, fb_ips, fb_err = eval_dns(spec, fb_data, spec["fallbackName"], fb_lat)
+                          if fb_ok:
+                              ok, cnames, ips, err = True, fb_cn, fb_ips, None
+                              provider = f"{spec['fallbackName']} (cross-check)"
+                              latency_ms = fb_lat
+                          else:
+                              err = f"{err} | fallback({spec['fallbackName']}): {fb_err}"
+                      except Exception as fb_e:
+                          err = f"{err} | fallback({spec['fallbackName']}) err: {fb_e}"
+              except Exception as p_e:
+                  if spec.get("fallbackUrl"):
+                      try:
+                          fb_data, fb_lat = query_doh(spec["fallbackUrl"])
+                          ok, cnames, ips, err = eval_dns(spec, fb_data, spec["fallbackName"], fb_lat)
+                          provider = f"{spec['fallbackName']} (fallback)"
+                          latency_ms = fb_lat
+                      except Exception as fb_e:
+                          err = f"Both DoH failed: primary={p_e}; fallback={fb_e}"
+                  else:
+                      err = f"DoH failed: {p_e}"
+
+              ntp_info = None
+              if ok and spec["qtype"] == "A" and spec.get("probeUdp123", True):
+                  ntp_info, ntp_err = probe_ntp_udp123(ips)
+                  if ntp_err:
+                      ok = False
+                      err = ntp_err
+
+              res = {
+                  "id": spec["id"],
+                  "region": spec["region"],
+                  "target": spec["host"],
+                  "recordType": f"{spec['qtype']}+UDP123" if (spec["qtype"] == "A" and spec.get("probeUdp123", True)) else spec["qtype"],
+                  "ok": ok,
+                  "provider": provider,
+                  "latencyMs": latency_ms,
+                  "cnames": cnames,
+                  "ips": ips,
+              }
+              if ntp_info:
+                  res["ntp"] = ntp_info
+              if err:
+                  res["error"] = err
+              return res
+
+          def run_web(spec):
+              t0 = time.monotonic()
+              try:
+                  with urllib.request.urlopen(spec["target"], timeout=8.0) as resp:
+                      body = resp.read().decode("utf-8", errors="replace").strip()
+                      lat = int((time.monotonic() - t0) * 1000)
+                      ok = resp.status == 200 and body == "ok"
+                      return {
+                          "id": spec["id"],
+                          "region": "WEB",
+                          "target": spec["target"],
+                          "recordType": "HTTPS",
+                          "ok": ok,
+                          "provider": "GitHub-Runner",
+                          "latencyMs": lat,
+                          "error": None if ok else f"HTTP {resp.status} body={body[:60]!r}",
+                      }
+              except Exception as e:
+                  return {
+                      "id": spec["id"],
+                      "region": "WEB",
+                      "target": spec["target"],
+                      "recordType": "HTTPS",
+                      "ok": False,
+                      "provider": "GitHub-Runner",
+                      "latencyMs": int((time.monotonic() - t0) * 1000),
+                      "error": str(e),
+                  }
+
+          # Pass 1
+          results = [run_dns_e2e(s) for s in dns_specs] + [run_web(s) for s in web_specs]
+
+          # Pass 2: retry failed checks once after 3s to filter transient UDP/network drops
+          if any(not r["ok"] for r in results):
+              time.sleep(3)
+              dns_map = {s["id"]: s for s in dns_specs}
+              web_map = {s["id"]: s for s in web_specs}
+              new_results = []
+              for r in results:
+                  if r["ok"]:
+                      new_results.append(r)
+                  elif r["id"] in dns_map:
+                      new_results.append(run_dns_e2e(dns_map[r["id"]]))
+                  elif r["id"] in web_map:
+                      new_results.append(run_web(web_map[r["id"]]))
+                  else:
+                      new_results.append(r)
+              results = new_results
+
+          all_ok = all(r["ok"] for r in results)
+
+          # Print sanitized summary only (never expose private hostnames or secrets in public logs)
+          for idx, r in enumerate(results, 1):
+              status_str = "OK  " if r["ok"] else "FAIL"
+              extra = ""
+              if r.get("ntp"):
+                  n = r["ntp"]
+                  extra = f"stratum={n['stratum']} offset={n['offsetSec']:+.3f}s rtt={n['rttMs']}ms"
+              elif not r["ok"]:
+                  extra = "check failed (details sent to private alert endpoint)"
+              print(f"[{idx:02d}] {status_str} [{r['region']:<6}] ({r['recordType']:<8}) {extra}")
+
+          # Report full diagnostics to Cloudflare Worker alert hub
+          payload = {
+              "source": "GitHub Actions E2E (DNS + UDP 123)",
+              "runUrl": run_url,
+              "timestamp": datetime.now(timezone.utc).isoformat(),
+              "ok": all_ok,
+              "results": results,
+          }
+          req = urllib.request.Request(
+              report_url,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Authorization": f"Bearer {admin_token}",
+                  "Content-Type": "application/json",
+                  "User-Agent": "teramoby-ntp-e2e-monitor/1.0",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              resp_data = json.loads(resp.read().decode("utf-8"))
+              print(f"Reported to alert hub: status={resp_data.get('state', {}).get('status')}, emailed={resp_data.get('emailed')}")
+
+          if not all_ok:
+              sys.exit(1)
+          PY
